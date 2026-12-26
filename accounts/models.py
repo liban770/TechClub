@@ -149,11 +149,8 @@ class UserActivity(models.Model):
 def log_activity(user, activity_type, title, description="", request=None):
     ip = None
     if request:
-        x_forwarded_for = request.META.get('HTTP_X_FORWARDED_FOR')
-        if x_forwarded_for:
-            ip = x_forwarded_for.split(',')[0].strip()
-        else:
-            ip = request.META.get('REMOTE_ADDR')
+        from .security import get_client_ip
+        ip = get_client_ip(request)
     return UserActivity.objects.create(
         user=user if getattr(user, 'is_authenticated', False) or isinstance(user, User) else None,
         activity_type=activity_type,

@@ -2,12 +2,15 @@ import csv
 from django.shortcuts import render, redirect, get_object_or_404
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required, user_passes_test
+from django.views.decorators.http import require_POST
 from django.http import HttpResponse, JsonResponse
 from django.utils import timezone
 from .models import Application, ApplicationStatus, ReferralSource, ExperienceLevel, DisciplineCategory, NotificationLog
 from .emails import send_application_confirmation, send_approval_notification, send_status_update_notification
 from accounts.models import User, UserRole, log_activity, notify_user
+from accounts.security import get_client_ip, is_rate_limited, record_failed_action
 from members.models import MemberProfile, Skill
+from techclub_core.utils import sanitize_csv_row
 
 def is_organizer(user):
     return user.is_authenticated and user.is_organizer
@@ -16,6 +19,19 @@ def is_organizer(user):
 
 def apply_view(request):
     if request.method == 'POST':
+        # Anti-bot Honeypot trap: silently discard automated bot submissions
+        honeypot = request.POST.get('website_hp', '').strip()
+        if honeypot:
+            messages.success(request, "Application successfully submitted! Our team will review your submission.")
+            return redirect('application_success')
+
+        # Rate limit public applications per IP (max 5 submissions per hour)
+        client_ip = get_client_ip(request)
+        is_blocked, _ = is_rate_limited('apply', client_ip, max_attempts=5, lockout_seconds=3600)
+        if is_blocked:
+            messages.error(request, "Too many applications submitted from this network. Please wait before trying again.")
+            return redirect('apply')
+
         full_name = request.POST.get('full_name', '').strip()
         email = request.POST.get('email', '').strip().lower()
         phone = request.POST.get('phone', '').strip()
@@ -91,6 +107,8 @@ def apply_view(request):
             portfolio_url=portfolio_url,
             status=ApplicationStatus.PENDING,
         )
+
+        record_failed_action('apply', client_ip, max_attempts=5, lockout_seconds=3600)
 
         # Dispatch confirmation email safely
         try:
@@ -203,6 +221,7 @@ def admin_application_detail_json(request, app_id):
 
 @login_required
 @user_passes_test(is_organizer)
+@require_POST
 def admin_application_action(request, app_id):
     app = get_object_or_404(Application, id=app_id)
     action = request.POST.get('action')
@@ -281,13 +300,12 @@ def admin_application_action(request, app_id):
             "Application Approved!",
             "Congratulations! Your application to TechClub has been approved. Welcome to our community.",
             "SUCCESS",
-            link="/dashboard/"
+            link="/member/dashboard/"
         )
 
-        activation_url = f"/accounts/activate/{token}/"
         messages.success(
             request, 
-            f"Approved {app.full_name}! Member profile created. Password setup link: {activation_url}"
+            f"Approved {app.full_name}! Member profile created and password setup email dispatched to {app.email}."
         )
 
     elif action == 'WAITLIST':
@@ -335,12 +353,12 @@ def admin_export_applications_csv(request):
     ])
 
     for app in Application.objects.all().order_by('-created_at'):
-        writer.writerow([
+        writer.writerow(sanitize_csv_row([
             app.id, app.full_name, app.email, app.phone, app.city,
             app.current_role, app.professional_category, app.organization,
             app.experience_level, app.skills, app.referral_source,
             app.status, app.organizer_notes, app.created_at.strftime('%Y-%m-%d %H:%M')
-        ])
+        ]))
 
     return response
 

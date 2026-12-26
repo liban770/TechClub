@@ -1,7 +1,10 @@
 from django.shortcuts import render, redirect, get_object_or_404
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required, user_passes_test
+from django.views.decorators.http import require_POST
+from django.db import transaction
 from .models import Meeting, MeetingParticipant, MeetingPurpose, MeetingStatus
+from .forms import MeetingForm
 from members.models import MemberProfile
 from django.core.exceptions import ValidationError
 from techclub_core.validators import validate_uploaded_image
@@ -42,12 +45,13 @@ def admin_meetings_list_view(request):
 @user_passes_test(is_organizer)
 def admin_meeting_create_view(request):
     if request.method == 'POST':
-        title = request.POST.get('title', '').strip()
-        purpose = request.POST.get('purpose', MeetingPurpose.MENTORSHIP)
-        start_datetime = request.POST.get('start_datetime')
-        end_datetime = request.POST.get('end_datetime')
-        venue = request.POST.get('venue', 'Hargeisa, Somaliland').strip()
-        meeting_link = request.POST.get('meeting_link', '').strip()
+        form = MeetingForm(request.POST)
+        if not form.is_valid():
+            for field, errs in form.errors.items():
+                for err in errs:
+                    messages.error(request, f"{field.replace('_', ' ').title()}: {err}" if field != '__all__' else str(err))
+            return redirect('admin_meetings')
+
         mentor_id = request.POST.get('mentor_id')
         mentee_id = request.POST.get('mentee_id')
         notes = request.POST.get('notes', '').strip()
@@ -64,19 +68,14 @@ def admin_meeting_create_view(request):
             messages.error(request, "Mentor and Mentee cannot be the same member.")
             return redirect('admin_meetings')
 
-        meeting = Meeting.objects.create(
-            title=title,
-            purpose=purpose,
-            start_datetime=start_datetime,
-            end_datetime=end_datetime,
-            venue=venue,
-            meeting_link=meeting_link,
-            cover_image=cover_image if cover_image else None,
-            organizer_notes=notes,
-            status=MeetingStatus.CONFIRMED,
-            created_by=request.user
-        )
+        meeting = form.save(commit=False)
+        meeting.cover_image = cover_image if cover_image else None
+        meeting.organizer_notes = notes
+        meeting.status = form.cleaned_data.get('status') or MeetingStatus.CONFIRMED
+        meeting.created_by = request.user
+        meeting.save()
 
+        mentor = None
         if mentor_id:
             mentor = MemberProfile.objects.filter(id=mentor_id).first()
             if mentor:
@@ -107,7 +106,7 @@ def admin_meeting_create_view(request):
                     notify_user(
                         mentee.user,
                         f"Mentorship Session: {meeting.title}",
-                        f"Your session '{meeting.title}' with {mentor.full_name if mentor_id and mentor else 'Mentor'} has been scheduled.",
+                        f"Your session '{meeting.title}' with {mentor.full_name if mentor else 'Mentor'} has been scheduled.",
                         "MEETING"
                     )
 
@@ -134,52 +133,57 @@ def admin_meeting_edit_view(request, meeting_id):
     mentee_part = meeting.participants.filter(role_in_meeting='MENTEE').first()
 
     if request.method == 'POST':
-        meeting.title = request.POST.get('title', '').strip()
-        meeting.purpose = request.POST.get('purpose', MeetingPurpose.MENTORSHIP)
-        meeting.start_datetime = request.POST.get('start_datetime')
-        meeting.end_datetime = request.POST.get('end_datetime')
-        meeting.venue = request.POST.get('venue', 'Hargeisa, Somaliland').strip()
-        meeting.meeting_link = request.POST.get('meeting_link', '').strip()
-        meeting.organizer_notes = request.POST.get('notes', '').strip()
-        meeting.status = request.POST.get('status', MeetingStatus.CONFIRMED)
+        form = MeetingForm(request.POST, instance=meeting)
+        if not form.is_valid():
+            for field, errs in form.errors.items():
+                for err in errs:
+                    messages.error(request, f"{field.replace('_', ' ').title()}: {err}" if field != '__all__' else str(err))
+            return redirect('admin_meeting_edit', meeting_id=meeting.id)
+
+        new_mentor_id = (request.POST.get('mentor_id') or '').strip()
+        new_mentee_id = (request.POST.get('mentee_id') or '').strip()
+        if new_mentor_id and new_mentee_id and new_mentor_id == new_mentee_id:
+            messages.error(request, "Mentor and Mentee cannot be the same member.")
+            return redirect('admin_meeting_edit', meeting_id=meeting.id)
 
         # Upload cover image from computer with strict security validation
         new_cover = request.FILES.get('cover_image')
         if new_cover:
             try:
                 validate_uploaded_image(new_cover)
-                meeting.cover_image = new_cover
             except ValidationError as e:
                 messages.error(request, f"Security Warning: {e.message}")
                 return redirect('admin_meeting_edit', meeting_id=meeting.id)
 
-        meeting.save()
+        with transaction.atomic():
+            meeting = form.save(commit=False)
+            meeting.organizer_notes = request.POST.get('notes', '').strip()
+            if not meeting.status:
+                meeting.status = MeetingStatus.CONFIRMED
+            if new_cover:
+                meeting.cover_image = new_cover
+            meeting.save()
 
-        # Update Mentor
-        new_mentor_id = request.POST.get('mentor_id')
-        if new_mentor_id:
-            mentor = MemberProfile.objects.filter(id=new_mentor_id).first()
-            if mentor:
-                MeetingParticipant.objects.update_or_create(
-                    meeting=meeting,
-                    role_in_meeting='MENTOR',
-                    defaults={'member': mentor, 'status': 'ACCEPTED'}
-                )
-        elif mentor_part:
-            mentor_part.delete()
+            # Replace Mentor & Mentee cleanly inside a transaction to avoid unique_together swaps colliding
+            meeting.participants.filter(role_in_meeting__in=['MENTOR', 'MENTEE']).delete()
 
-        # Update Mentee
-        new_mentee_id = request.POST.get('mentee_id')
-        if new_mentee_id:
-            mentee = MemberProfile.objects.filter(id=new_mentee_id).first()
-            if mentee:
-                MeetingParticipant.objects.update_or_create(
-                    meeting=meeting,
-                    role_in_meeting='MENTEE',
-                    defaults={'member': mentee, 'status': 'ACCEPTED'}
-                )
-        elif mentee_part:
-            mentee_part.delete()
+            if new_mentor_id:
+                mentor = MemberProfile.objects.filter(id=new_mentor_id).first()
+                if mentor:
+                    MeetingParticipant.objects.update_or_create(
+                        meeting=meeting,
+                        member=mentor,
+                        defaults={'role_in_meeting': 'MENTOR', 'status': 'ACCEPTED'}
+                    )
+
+            if new_mentee_id:
+                mentee = MemberProfile.objects.filter(id=new_mentee_id).first()
+                if mentee:
+                    MeetingParticipant.objects.update_or_create(
+                        meeting=meeting,
+                        member=mentee,
+                        defaults={'role_in_meeting': 'MENTEE', 'status': 'ACCEPTED'}
+                    )
 
         log_activity(
             request.user,
@@ -203,23 +207,24 @@ def admin_meeting_edit_view(request, meeting_id):
 
 @login_required
 @user_passes_test(is_organizer)
+@require_POST
 def admin_meeting_delete_view(request, meeting_id):
-    if request.method == 'POST':
-        meeting = get_object_or_404(Meeting, id=meeting_id)
-        title = meeting.title
-        log_activity(
-            request.user,
-            'MEETING_DELETED',
-            f"Deleted Meeting: {title}",
-            f"Organizer {request.user.email} permanently removed meeting '{title}'.",
-            request=request
-        )
-        meeting.delete()
-        messages.success(request, f"Meeting session '{title}' deleted successfully.")
+    meeting = get_object_or_404(Meeting, id=meeting_id)
+    title = meeting.title
+    log_activity(
+        request.user,
+        'MEETING_DELETED',
+        f"Deleted Meeting: {title}",
+        f"Organizer {request.user.email} permanently removed meeting '{title}'.",
+        request=request
+    )
+    meeting.delete()
+    messages.success(request, f"Meeting session '{title}' deleted successfully.")
     return redirect('admin_meetings')
 
 @login_required
 @user_passes_test(is_organizer)
+@require_POST
 def admin_meeting_action_view(request, meeting_id):
     meeting = get_object_or_404(Meeting, id=meeting_id)
     action = request.POST.get('action')

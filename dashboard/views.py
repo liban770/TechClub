@@ -1,16 +1,19 @@
+import io
+import json
 from django.shortcuts import render, redirect, get_object_or_404
 from django.contrib.auth.decorators import login_required, user_passes_test
+from django.views.decorators.http import require_POST
 from django.db.models import Count, Avg
 from django.utils import timezone
 from django.core.management import call_command
 from django.http import HttpResponse
-import io
 from applications.models import Application, ApplicationStatus, ReferralSource, DisciplineCategory
 from members.models import MemberProfile, Skill
 from events.models import Event, EventRegistration, EventFeedback
 from meetings.models import Meeting
-from announcements.models import Announcement, PublicationStatus
+from announcements.models import Announcement, AnnouncementAudience, PublicationStatus
 from accounts.models import User, UserRole, UserActivity, log_activity, notify_user
+from accounts.security import get_client_ip, is_rate_limited, record_failed_action
 
 from django.core.exceptions import ValidationError
 from techclub_core.validators import validate_uploaded_image
@@ -20,12 +23,28 @@ from .models import PartnershipInquiry, FounderProfile, CorporatePartner, Partne
 def is_organizer(user):
     return user.is_authenticated and user.is_organizer
 
+
+def _visible_announcements_for_user(user):
+    """Filter published announcements strictly by target audience role."""
+    qs = Announcement.objects.filter(publication_status=PublicationStatus.PUBLISHED)
+    if not user or not user.is_authenticated:
+        return qs.filter(audience=AnnouncementAudience.ALL)
+    if getattr(user, 'is_organizer', False):
+        return qs
+    allowed = [AnnouncementAudience.ALL]
+    profile = getattr(user, 'profile', None)
+    if getattr(user, 'is_community_member', False) or profile is not None:
+        allowed.append(AnnouncementAudience.MEMBERS)
+    if profile and getattr(profile, 'is_mentor', False):
+        allowed.append(AnnouncementAudience.MENTORS)
+    return qs.filter(audience__in=allowed)
+
 # --- PUBLIC PAGES ---
 
 def home_view(request):
     featured_events = Event.objects.filter(status='OPEN').order_by('start_datetime')[:3]
-    featured_members = MemberProfile.objects.exclude(profile_visibility='PRIVATE').prefetch_related('skills').order_by('-is_mentor')[:6]
-    announcements = Announcement.objects.filter(publication_status=PublicationStatus.PUBLISHED)[:3]
+    featured_members = MemberProfile.objects.filter(profile_visibility='PUBLIC').prefetch_related('skills').order_by('-is_mentor')[:6]
+    announcements = _visible_announcements_for_user(request.user)[:3]
 
     total_members = MemberProfile.objects.count()
     total_events = Event.objects.count()
@@ -185,8 +204,8 @@ def admin_overview_view(request):
 
 @login_required
 @user_passes_test(is_organizer)
+@require_POST
 def admin_inquiry_toggle_view(request, inquiry_id):
-    from django.shortcuts import get_object_or_404
     inquiry = get_object_or_404(PartnershipInquiry, id=inquiry_id)
     inquiry.is_reviewed = not inquiry.is_reviewed
     inquiry.save()
@@ -272,11 +291,12 @@ def admin_reports_view(request):
 
 @login_required
 @user_passes_test(is_organizer)
+@require_POST
 def admin_backup_download_view(request):
     """
-    1-Click Founder Database Backup:
-    Generates a full JSON snapshot of all system models (accounts, applications, members,
-    events, tickets, certificates, meetings, announcements, dashboard) and streams it as a download.
+    1-Click Founder Database Backup (Sanitized):
+    Generates a JSON snapshot of all system models while stripping sensitive
+    authentication secrets (password hashes, activation tokens, OTP codes).
     """
     buffer = io.StringIO()
     call_command(
@@ -293,7 +313,14 @@ def admin_backup_download_view(request):
         indent=2,
         stdout=buffer
     )
-    backup_data = buffer.getvalue()
+    raw_records = json.loads(buffer.getvalue() or '[]')
+    for record in raw_records:
+        if record.get('model') == 'accounts.user':
+            fields = record.get('fields', {})
+            fields.pop('password', None)
+            fields.pop('activation_token', None)
+            fields.pop('otp_code', None)
+    backup_data = json.dumps(raw_records, indent=2)
     timestamp = timezone.now().strftime('%Y-%m-%d_%H%M')
     filename = f"techclub_backup_{timestamp}.json"
 
@@ -301,7 +328,7 @@ def admin_backup_download_view(request):
         request.user,
         'BACKUP_DOWNLOADED',
         "Founder Full Database Backup Exported",
-        f"Organizer {request.user.email} generated and downloaded a full JSON database snapshot ({len(backup_data)} bytes).",
+        f"Organizer {request.user.email} generated and downloaded a sanitized JSON database snapshot ({len(backup_data)} bytes).",
         request=request
     )
 
@@ -351,7 +378,7 @@ def member_dashboard_view(request):
     if profile.github_url or profile.linkedin_url or profile.portfolio_url: completion_points += 20
     profile_completion = min(100, completion_points)
 
-    announcements = Announcement.objects.filter(publication_status=PublicationStatus.PUBLISHED)[:5]
+    announcements = _visible_announcements_for_user(request.user)[:5]
     upcoming_events = Event.objects.filter(status='OPEN').order_by('start_datetime')[:3]
     my_activities = UserActivity.objects.filter(user=request.user).order_by('-created_at')[:6]
 
@@ -406,6 +433,13 @@ def partner_apply_view(request):
         honeypot = request.POST.get('company_security_check_hp', '').strip()
         if honeypot:
             messages.success(request, "Your partnership proposal has been received.")
+            return redirect('partners')
+
+        # Rate limit partner submissions per IP (max 5 per hour)
+        client_ip = get_client_ip(request)
+        is_blocked, _ = is_rate_limited('partner_apply', client_ip, max_attempts=5, lockout_seconds=3600)
+        if is_blocked:
+            messages.error(request, "Too many partnership proposals submitted from this network. Please wait before trying again.")
             return redirect('partners')
 
         company_name = request.POST.get('company_name', '').strip()
@@ -463,6 +497,7 @@ def partner_apply_view(request):
             logo=logo_file,
             chairman_photo=chairman_photo_file,
         )
+        record_failed_action('partner_apply', client_ip, max_attempts=5, lockout_seconds=3600)
 
         log_activity(
             user=request.user if request.user.is_authenticated else None,
@@ -519,30 +554,30 @@ def admin_partners_manage_view(request):
 
 @login_required
 @user_passes_test(is_organizer)
+@require_POST
 def admin_partner_status_view(request, partner_id, new_status):
     partner = get_object_or_404(CorporatePartner, id=partner_id)
-    if request.method == 'POST':
-        if new_status in PartnerStatus.values:
-            partner.status = new_status
-            if new_status == PartnerStatus.APPROVED:
-                partner.is_published = True
-                partner.reviewed_at = timezone.now()
-                partner.reviewed_by = request.user
-                messages.success(request, f"Partner '{partner.company_name}' has been APPROVED and is now live on the public website and homepage!")
-            elif new_status == PartnerStatus.UNDER_REVIEW:
-                messages.info(request, f"Partner '{partner.company_name}' marked as UNDER REVIEW.")
-            elif new_status == PartnerStatus.REJECTED:
-                partner.is_published = False
-                messages.warning(request, f"Partner '{partner.company_name}' proposal declined.")
-            partner.save()
+    if new_status in PartnerStatus.values:
+        partner.status = new_status
+        if new_status == PartnerStatus.APPROVED:
+            partner.is_published = True
+            partner.reviewed_at = timezone.now()
+            partner.reviewed_by = request.user
+            messages.success(request, f"Partner '{partner.company_name}' has been APPROVED and is now live on the public website and homepage!")
+        elif new_status == PartnerStatus.UNDER_REVIEW:
+            messages.info(request, f"Partner '{partner.company_name}' marked as UNDER REVIEW.")
+        elif new_status == PartnerStatus.REJECTED:
+            partner.is_published = False
+            messages.warning(request, f"Partner '{partner.company_name}' proposal declined.")
+        partner.save()
 
-            log_activity(
-                user=request.user,
-                activity_type=f"PARTNER_{new_status}",
-                title=f"Partner '{partner.company_name}' set to {new_status}",
-                description=f"Organizer {request.user.username} set status of partner '{partner.company_name}' to {new_status}.",
-                request=request
-            )
+        log_activity(
+            user=request.user,
+            activity_type=f"PARTNER_{new_status}",
+            title=f"Partner '{partner.company_name}' set to {new_status}",
+            description=f"Organizer {request.user.username} set status of partner '{partner.company_name}' to {new_status}.",
+            request=request
+        )
     return redirect('admin_partners')
 
 
@@ -552,7 +587,11 @@ def admin_partner_edit_view(request, partner_id):
     partner = get_object_or_404(CorporatePartner, id=partner_id)
     if request.method == 'POST':
         partner.tier = request.POST.get('tier', partner.tier)
-        partner.display_order = int(request.POST.get('display_order', partner.display_order) or 0)
+        try:
+            partner.display_order = max(0, int(request.POST.get('display_order', partner.display_order) or 0))
+        except (ValueError, TypeError):
+            messages.error(request, "Display order must be a valid non-negative integer.")
+            return redirect('admin_partner_edit', partner_id=partner.id)
         partner.is_published = request.POST.get('is_published') == '1'
         partner.is_featured_home = request.POST.get('is_featured_home') == '1'
         partner.chairman_name = request.POST.get('chairman_name', partner.chairman_name).strip()
@@ -567,18 +606,18 @@ def admin_partner_edit_view(request, partner_id):
 
 @login_required
 @user_passes_test(is_organizer)
+@require_POST
 def admin_partner_delete_view(request, partner_id):
     partner = get_object_or_404(CorporatePartner, id=partner_id)
-    if request.method == 'POST':
-        company_name = partner.company_name
-        partner.delete()
-        log_activity(
-            user=request.user,
-            activity_type="PARTNER_DELETED",
-            title=f"Partner '{company_name}' deleted",
-            description=f"Organizer {request.user.username} permanently deleted corporate partner '{company_name}'.",
-            request=request
-        )
-        messages.success(request, f"Corporate partner '{company_name}' has been permanently deleted.")
+    company_name = partner.company_name
+    partner.delete()
+    log_activity(
+        user=request.user,
+        activity_type="PARTNER_DELETED",
+        title=f"Partner '{company_name}' deleted",
+        description=f"Organizer {request.user.username} permanently deleted corporate partner '{company_name}'.",
+        request=request
+    )
+    messages.success(request, f"Corporate partner '{company_name}' has been permanently deleted.")
     return redirect('admin_partners')
 

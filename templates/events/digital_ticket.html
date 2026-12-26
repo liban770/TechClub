@@ -413,7 +413,7 @@
               </div>
 
               {% if res.user_can_access %}
-              <a href="{% url 'event_resource_download' res.id %}?ticket={{ registration.ticket_code }}" class="px-3 py-1.5 rounded-lg bg-primary text-on-primary hover:bg-neutral-800 text-[11px] font-bold shrink-0 flex items-center gap-1 transition-colors shadow-sm">
+              <a href="{% url 'event_resource_download' res.id %}" class="px-3 py-1.5 rounded-lg bg-primary text-on-primary hover:bg-neutral-800 text-[11px] font-bold shrink-0 flex items-center gap-1 transition-colors shadow-sm">
                 <span class="material-symbols-outlined text-[14px]">download</span>
                 <span>Download</span>
               </a>
@@ -496,7 +496,7 @@
             <span>Share Pass</span>
           </button>
 
-          {% if registration.status != 'CANCELLED' and registration.attendance_status != 'ATTENDED' %}
+          {% if can_manage_ticket and registration.status != 'CANCELLED' and registration.attendance_status != 'ATTENDED' %}
           <button type="button" onclick="openCancelModal()" class="px-3.5 py-2.5 rounded-xl bg-rose-50 text-rose-800 border border-rose-200 hover:bg-rose-100 font-bold text-xs transition-colors flex items-center gap-1.5" title="Release seat to waitlist if you cannot attend">
             <span class="material-symbols-outlined text-[15px] text-rose-600">event_busy</span>
             <span>Cancel RSVP</span>

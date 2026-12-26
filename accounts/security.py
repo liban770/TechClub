@@ -1,20 +1,29 @@
+from django.conf import settings
 from django.core.cache import cache
+
 
 def get_client_ip(request):
     """
-    Extracts the client's actual remote IP address safely.
-    Uses REMOTE_ADDR by default to prevent client header spoofing.
+    Extracts the client's remote IP address safely.
+    - When TRUST_PROXY_HEADERS is False, always uses REMOTE_ADDR (unspoofable).
+    - When behind TRUSTED_PROXY_COUNT verified reverse proxies (e.g. Nginx, Vercel, Render),
+      selects the rightmost client hop appended by the trusted proxy chain rather than the
+      attacker-controlled leftmost X-Forwarded-For value.
     """
     if not request:
         return '127.0.0.1'
-    # In production behind a verified reverse proxy (e.g. Nginx), X-Forwarded-For can be used.
-    # Otherwise REMOTE_ADDR is untamperable by the client.
-    x_forwarded_for = request.META.get('HTTP_X_FORWARDED_FOR')
-    if x_forwarded_for:
-        ip = x_forwarded_for.split(',')[0].strip()
-    else:
-        ip = request.META.get('REMOTE_ADDR', '127.0.0.1')
-    return ip
+
+    if getattr(settings, 'TRUST_PROXY_HEADERS', False):
+        x_forwarded_for = request.META.get('HTTP_X_FORWARDED_FOR', '')
+        if x_forwarded_for:
+            parts = [p.strip() for p in x_forwarded_for.split(',') if p.strip()]
+            if parts:
+                proxy_count = max(1, int(getattr(settings, 'TRUSTED_PROXY_COUNT', 1)))
+                idx = max(0, len(parts) - proxy_count)
+                return parts[idx]
+
+    return request.META.get('REMOTE_ADDR', '127.0.0.1')
+
 
 def is_rate_limited(action_prefix, identifier, max_attempts=5, lockout_seconds=900):
     """
@@ -26,10 +35,11 @@ def is_rate_limited(action_prefix, identifier, max_attempts=5, lockout_seconds=9
     if not record:
         return False, 0
 
-    count = record.get('count', 0)
+    count = record.get('count', 0) if isinstance(record, dict) else int(record)
     if count >= max_attempts:
         return True, lockout_seconds
     return False, 0
+
 
 def record_failed_action(action_prefix, identifier, max_attempts=5, lockout_seconds=900):
     """
@@ -40,8 +50,9 @@ def record_failed_action(action_prefix, identifier, max_attempts=5, lockout_seco
     if not record:
         cache.set(cache_key, {'count': 1}, timeout=lockout_seconds)
     else:
-        record['count'] += 1
-        cache.set(cache_key, record, timeout=lockout_seconds)
+        count = record.get('count', 0) if isinstance(record, dict) else int(record)
+        cache.set(cache_key, {'count': count + 1}, timeout=lockout_seconds)
+
 
 def clear_rate_limit(action_prefix, identifier):
     """

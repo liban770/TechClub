@@ -1,7 +1,9 @@
 from django.shortcuts import render, redirect, get_object_or_404
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required, user_passes_test
+from django.views.decorators.http import require_POST
 from .models import Announcement, AnnouncementCategory, AnnouncementAudience, PublicationStatus
+from .forms import AnnouncementForm
 from accounts.models import log_activity
 
 def is_organizer(user):
@@ -23,37 +25,32 @@ def admin_announcements_list_view(request):
 
 @login_required
 @user_passes_test(is_organizer)
+@require_POST
 def admin_announcement_create_view(request):
-    if request.method == 'POST':
-        title = request.POST.get('title', '').strip()
-        content = request.POST.get('content', '').strip()
-        category = request.POST.get('category', AnnouncementCategory.NEWS)
-        audience = request.POST.get('audience', AnnouncementAudience.ALL)
-        is_pinned = 'is_pinned' in request.POST
-
-        announcement = Announcement.objects.create(
-            title=title,
-            content=content,
-            category=category,
-            audience=audience,
-            is_pinned=is_pinned,
-            publication_status=PublicationStatus.PUBLISHED,
-            created_by=request.user
-        )
-        log_activity(
-            request.user,
-            'ANNOUNCEMENT_PUBLISHED',
-            f"Broadcast: {announcement.title}",
-            f"Organizer published broadcast '{announcement.title}' for {announcement.audience}.",
-            request=request
-        )
-        messages.success(request, f"Published broadcast: '{announcement.title}' successfully.")
+    form = AnnouncementForm(request.POST)
+    if not form.is_valid():
+        for field, errs in form.errors.items():
+            for err in errs:
+                messages.error(request, f"{field.replace('_', ' ').title()}: {err}")
         return redirect('admin_announcements')
 
+    announcement = form.save(commit=False)
+    announcement.publication_status = PublicationStatus.PUBLISHED
+    announcement.created_by = request.user
+    announcement.save()
+    log_activity(
+        request.user,
+        'ANNOUNCEMENT_PUBLISHED',
+        f"Broadcast: {announcement.title}",
+        f"Organizer published broadcast '{announcement.title}' for {announcement.audience}.",
+        request=request
+    )
+    messages.success(request, f"Published broadcast: '{announcement.title}' successfully.")
     return redirect('admin_announcements')
 
 @login_required
 @user_passes_test(is_organizer)
+@require_POST
 def admin_announcement_action_view(request, announcement_id):
     announcement = get_object_or_404(Announcement, id=announcement_id)
     action = request.POST.get('action')
@@ -74,23 +71,23 @@ def admin_announcement_action_view(request, announcement_id):
 
 @login_required
 @user_passes_test(is_organizer)
+@require_POST
 def admin_announcement_edit_view(request, announcement_id):
     announcement = get_object_or_404(Announcement, id=announcement_id)
-    if request.method == 'POST':
-        announcement.title = request.POST.get('title', '').strip()
-        announcement.content = request.POST.get('content', '').strip()
-        announcement.category = request.POST.get('category', AnnouncementCategory.NEWS)
-        announcement.audience = request.POST.get('audience', AnnouncementAudience.ALL)
-        announcement.is_pinned = 'is_pinned' in request.POST
-        announcement.save()
+    form = AnnouncementForm(request.POST, instance=announcement)
+    if not form.is_valid():
+        for field, errs in form.errors.items():
+            for err in errs:
+                messages.error(request, f"{field.replace('_', ' ').title()}: {err}")
+        return redirect('admin_announcements')
 
-        log_activity(
-            request.user,
-            'ANNOUNCEMENT_UPDATED',
-            f"Updated Broadcast: {announcement.title}",
-            f"Organizer {request.user.email} updated announcement '{announcement.title}'.",
-            request=request
-        )
-        messages.success(request, f"Announcement '{announcement.title}' updated successfully.")
-
+    announcement = form.save()
+    log_activity(
+        request.user,
+        'ANNOUNCEMENT_UPDATED',
+        f"Updated Broadcast: {announcement.title}",
+        f"Organizer {request.user.email} updated announcement '{announcement.title}'.",
+        request=request
+    )
+    messages.success(request, f"Announcement '{announcement.title}' updated successfully.")
     return redirect('admin_announcements')

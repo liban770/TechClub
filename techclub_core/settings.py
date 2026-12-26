@@ -5,8 +5,10 @@ Configured for TechClub with PostgreSQL, Tailwind CSS tokens, and modular apps.
 
 from pathlib import Path
 import os
-
+import sys
+import tempfile
 import importlib
+from django.core.checks import Warning, register, Tags
 
 try:
     dj_database_url = importlib.import_module('dj_database_url')
@@ -15,11 +17,28 @@ except ImportError:
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
-SECRET_KEY = os.environ.get('SECRET_KEY', 'django-insecure-techclub-som-secret-key-2025-hargeisa')
+_DEFAULT_INSECURE_SECRET_KEY = 'django-insecure-techclub-som-secret-key-2025-hargeisa'
+SECRET_KEY = os.environ.get('SECRET_KEY', _DEFAULT_INSECURE_SECRET_KEY)
+
+TESTING = 'test' in sys.argv or 'pytest' in sys.argv
 
 # In production (e.g. Vercel), default DEBUG to False for security. Locally default to True.
 _default_debug = 'False' if ('VERCEL' in os.environ or os.environ.get('ENVIRONMENT') == 'production') else 'True'
 DEBUG = os.environ.get('DJANGO_DEBUG', os.environ.get('DEBUG', _default_debug)).lower() in ('true', '1')
+
+
+@register(Tags.security)
+def check_production_secret_key(app_configs, **kwargs):
+    errors = []
+    if not DEBUG and not TESTING and SECRET_KEY == _DEFAULT_INSECURE_SECRET_KEY:
+        errors.append(
+            Warning(
+                'Using the default development SECRET_KEY with DEBUG=False.',
+                hint='Set a strong random SECRET_KEY environment variable in production.',
+                id='techclub.W001',
+            )
+        )
+    return errors
 
 ALLOWED_HOSTS = [h.strip() for h in os.environ.get('ALLOWED_HOSTS', '127.0.0.1,localhost,testserver,.vercel.app,techclub-platform.vercel.app').split(',') if h.strip()]
 
@@ -205,6 +224,43 @@ FILE_UPLOAD_MAX_MEMORY_SIZE = 10 * 1024 * 1024  # 10 MB
 # Reverse Proxy & Cloud SSL Headers (Vercel, Render, Nginx)
 SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
 USE_X_FORWARDED_HOST = True
+TRUST_PROXY_HEADERS = os.environ.get(
+    'TRUST_PROXY_HEADERS',
+    'True' if ('VERCEL' in os.environ or 'RENDER_EXTERNAL_HOSTNAME' in os.environ) else 'False'
+).lower() in ('true', '1')
+TRUSTED_PROXY_COUNT = max(1, int(os.environ.get('TRUSTED_PROXY_COUNT', '1')))
+
+# Canonical Site URL (used in WhatsApp passes, emails, and verification links outside request context)
+_default_site_url = 'http://127.0.0.1:8000'
+if vercel_url:
+    _default_site_url = f"https://{vercel_url}"
+elif render_hostname:
+    _default_site_url = f"https://{render_hostname}"
+SITE_URL = os.environ.get('SITE_URL', _default_site_url).rstrip('/')
+
+# Distributed / Shared Cache Configuration (Rate Limiting & Global Stats)
+REDIS_URL = os.environ.get('REDIS_URL', '').strip()
+if TESTING:
+    CACHES = {
+        'default': {
+            'BACKEND': 'django.core.cache.backends.locmem.LocMemCache',
+            'LOCATION': 'techclub-test-cache',
+        }
+    }
+elif REDIS_URL:
+    CACHES = {
+        'default': {
+            'BACKEND': 'django.core.cache.backends.redis.RedisCache',
+            'LOCATION': REDIS_URL,
+        }
+    }
+else:
+    CACHES = {
+        'default': {
+            'BACKEND': 'django.core.cache.backends.filebased.FileBasedCache',
+            'LOCATION': os.path.join(tempfile.gettempdir(), 'techclub_cache'),
+        }
+    }
 
 # Production HTTPS Hardening
 if not DEBUG:
@@ -230,9 +286,23 @@ STATIC_ROOT = BASE_DIR / 'staticfiles'
 WHITENOISE_USE_FINDERS = True
 WHITENOISE_MANIFEST_STRICT = False
 
+# Optional S3 / Cloudflare R2 Object Storage for persistent production media
+AWS_STORAGE_BUCKET_NAME = os.environ.get('AWS_STORAGE_BUCKET_NAME', '').strip()
+if AWS_STORAGE_BUCKET_NAME:
+    AWS_S3_ENDPOINT_URL = os.environ.get('AWS_S3_ENDPOINT_URL', '').strip() or None
+    AWS_S3_REGION_NAME = os.environ.get('AWS_S3_REGION_NAME', 'auto').strip()
+    AWS_S3_CUSTOM_DOMAIN = os.environ.get('AWS_S3_CUSTOM_DOMAIN', '').strip() or None
+    AWS_ACCESS_KEY_ID = os.environ.get('AWS_ACCESS_KEY_ID', '').strip()
+    AWS_SECRET_ACCESS_KEY = os.environ.get('AWS_SECRET_ACCESS_KEY', '').strip()
+    AWS_DEFAULT_ACL = None
+    AWS_QUERYSTRING_AUTH = False
+    _DEFAULT_FILE_STORAGE = "storages.backends.s3.S3Storage"
+else:
+    _DEFAULT_FILE_STORAGE = "django.core.files.storage.FileSystemStorage"
+
 STORAGES = {
     "default": {
-        "BACKEND": "django.core.files.storage.FileSystemStorage",
+        "BACKEND": _DEFAULT_FILE_STORAGE,
     },
     "staticfiles": {
         "BACKEND": "whitenoise.storage.CompressedStaticFilesStorage",

@@ -19,10 +19,13 @@
     </div>
 
     <div class="flex items-center gap-2.5 flex-wrap">
-      <a href="{% url 'admin_backup_download' %}" class="flex items-center gap-1.5 px-3.5 py-2 bg-primary text-on-primary hover:bg-neutral-800 text-xs font-bold rounded-lg shadow-sm transition-all" title="Export complete system database as JSON">
-        <span class="material-symbols-outlined text-[16px]">cloud_download</span>
-        <span>Download Full Backup (JSON)</span>
-      </a>
+      <form method="POST" action="{% url 'admin_backup_download' %}" class="inline">
+        {% csrf_token %}
+        <button type="submit" class="flex items-center gap-1.5 px-3.5 py-2 bg-primary text-on-primary hover:bg-neutral-800 text-xs font-bold rounded-lg shadow-sm transition-all cursor-pointer" title="Export sanitized system database as JSON">
+          <span class="material-symbols-outlined text-[16px]">cloud_download</span>
+          <span>Download Full Backup (JSON)</span>
+        </button>
+      </form>
       <a href="{% url 'admin_export_applications_csv' %}" class="flex items-center gap-1.5 px-3.5 py-2 bg-surface-container-lowest text-on-surface text-xs font-bold rounded-lg border border-surface-container-high shadow-sm hover:bg-surface-container transition-all">
         <span class="material-symbols-outlined text-[16px]">download</span>
         <span>Applications CSV</span>

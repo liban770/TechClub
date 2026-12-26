@@ -1,5 +1,6 @@
 from django.core.mail import send_mail
 from django.conf import settings
+from techclub_core.utils import get_site_url
 from .models import NotificationLog
 
 def send_application_confirmation(application, request=None):
@@ -50,10 +51,7 @@ Hargeisa, Somaliland
 
 def send_approval_notification(application, user, request=None):
     token = user.activation_token
-    if request:
-        base_url = request.build_absolute_uri('/')[:-1]
-    else:
-        base_url = "http://127.0.0.1:8000"
+    base_url = get_site_url(request)
     activation_url = f"{base_url}/accounts/activate/{token}/"
 
     subject = "Welcome to TechClub! Set up your member account"
@@ -75,6 +73,7 @@ Welcome aboard!
 TechClub Organizing Board
 Hargeisa Node
 """
+    redacted_content = content.replace(activation_url, f"{base_url}/accounts/activate/[REDACTED]/")
     status_str = "Delivered (Logged)"
     try:
         send_mail(
@@ -93,8 +92,8 @@ Hargeisa Node
             recipient_name=application.full_name,
             message_type='APPLICATION_APPROVED',
             subject=subject,
-            content=content,
-            activation_url=activation_url,
+            content=redacted_content,
+            activation_url=None,
             delivery_status=status_str[:120]
         )
     except Exception:
@@ -229,13 +228,14 @@ Hargeisa, Somaliland
     except Exception as e:
         status_str = f"Queued (Simulated: {str(e)[:40]})"
 
+    redacted_content = content.replace(str(otp_code), "[REDACTED]")
     try:
         NotificationLog.objects.create(
             recipient_email=user.email,
             recipient_name=recipient_name,
             message_type='PASSWORD_RESET_OTP',
             subject=subject,
-            content=content,
+            content=redacted_content,
             delivery_status=status_str[:120]
         )
     except Exception:

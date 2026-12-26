@@ -1,7 +1,11 @@
+from datetime import timedelta
+import hashlib
+import hmac
 from django.db import models
 from django.conf import settings
 from django.utils import timezone
 from members.models import MemberProfile
+from techclub_core.utils import get_site_url
 
 class EventCategory(models.TextChoices):
     MEETUP = 'Technical Meetup', 'Technical Meetup'
@@ -116,6 +120,18 @@ class Event(models.Model):
         return self.event_mode in (EventMode.ONLINE, EventMode.HYBRID)
 
     @property
+    def is_within_live_window(self):
+        """Returns True if the event is actively live or within the valid check-in window."""
+        if self.status in (EventStatus.CANCELLED, EventStatus.DRAFT):
+            return False
+        if self.is_live_now:
+            return True
+        now = timezone.now()
+        window_start = self.start_datetime - timedelta(minutes=30)
+        window_end = self.end_datetime + timedelta(hours=2)
+        return window_start <= now <= window_end
+
+    @property
     def audience_badge_info(self):
         if self.audience_role == EventAudienceRole.MENTOR:
             return {
@@ -212,7 +228,7 @@ class EventRegistration(models.Model):
 
     def ensure_ticket_code(self):
         if not self.ticket_code:
-            self.ticket_code = f"TC-EVT-{secrets.token_hex(4).upper()}"
+            self.ticket_code = f"TC-EVT-{secrets.token_hex(8).upper()}"
         return self.ticket_code
 
     def generate_qr_code(self):
@@ -236,13 +252,31 @@ class EventRegistration(models.Model):
 
     def issue_certificate_if_attended(self):
         if self.attendance_status == 'ATTENDED' and not self.certificate_id:
-            self.certificate_id = f"TC-CERT-{secrets.token_hex(4).upper()}"
+            self.certificate_id = f"TC-CERT-{secrets.token_hex(6).upper()}"
             self.certificate_issued_at = timezone.now()
+
+    @property
+    def verification_hash(self):
+        """Cryptographic HMAC-SHA256 verification digest for tamper-evident certificates."""
+        if not self.certificate_id:
+            return ""
+        issued_ts = self.certificate_issued_at.isoformat() if self.certificate_issued_at else ""
+        payload = f"{self.certificate_id}:{self.event_id}:{self.attendee_email.lower()}:{issued_ts}"
+        return hmac.new(
+            settings.SECRET_KEY.encode('utf-8'),
+            payload.encode('utf-8'),
+            hashlib.sha256,
+        ).hexdigest()
+
+    @property
+    def short_verification_hash(self):
+        digest = self.verification_hash
+        return digest[:16].upper() if digest else ""
 
     def save(self, *args, **kwargs):
         self.ensure_ticket_code()
         if self.attendance_status == 'ATTENDED' and not self.certificate_id:
-            self.certificate_id = f"TC-CERT-{secrets.token_hex(4).upper()}"
+            self.certificate_id = f"TC-CERT-{secrets.token_hex(6).upper()}"
             self.certificate_issued_at = timezone.now()
 
         if not self.qr_code_image:
@@ -270,13 +304,14 @@ class EventRegistration(models.Model):
     def whatsapp_ticket_url(self):
         """Direct link to send confirmation and ticket pass to attendee's WhatsApp."""
         digits = ''.join(c for c in self.attendee_phone if c.isdigit())
+        ticket_url = f"{get_site_url()}/events/ticket/{self.ticket_code}/"
         msg = (
             f"Assalamu Alaykum {self.attendee_name}!\n\n"
             f"Your registration for '{self.event.title}' is confirmed.\n"
             f"Ticket Code: {self.ticket_code}\n"
             f"Date: {self.event.start_datetime.strftime('%A, %b %d, %Y at %I:%M %p')}\n"
             f"Venue: {self.event.venue}\n\n"
-            f"View your digital pass & QR code: http://127.0.0.1:8000/events/ticket/{self.ticket_code}/\n\n"
+            f"View your digital pass & QR code: {ticket_url}\n\n"
             f"TechClub Hargeisa — Connect. Learn. Build Together."
         )
         encoded = urllib.parse.quote(msg)

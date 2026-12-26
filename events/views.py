@@ -7,20 +7,42 @@ from django.shortcuts import render, redirect, get_object_or_404
 from django.urls import reverse
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required, user_passes_test
+from django.views.decorators.http import require_POST
 from django.http import HttpResponse, JsonResponse, FileResponse, Http404
 from django.utils import timezone
 from .models import (
     Event, EventRegistration, EventCategory, EventStatus, EventMode, EventAudienceRole,
     EventResource, EventResourceType, ResourceAccessRole, EventFeedback
 )
+from .forms import EventForm
 from members.models import MemberProfile
+from dashboard.models import FounderProfile
 from applications.emails import send_event_registration_confirmation
 from django.core.exceptions import ValidationError
 from techclub_core.validators import validate_uploaded_image, validate_uploaded_document
+from techclub_core.utils import sanitize_csv_row
 from accounts.models import log_activity, notify_user
 
 def is_organizer(user):
     return user.is_authenticated and user.is_organizer
+
+
+def _can_manage_registration(request, registration):
+    """
+    Enforces ticket ownership:
+    - Organizers may manage any ticket.
+    - Member-linked tickets require the owning authenticated user.
+    - Guest tickets (no linked member account) rely on the high-entropy ticket capability code.
+    """
+    if request.user.is_authenticated and getattr(request.user, 'is_organizer', False):
+        return True
+    if registration.member_id is not None:
+        return (
+            request.user.is_authenticated
+            and registration.member
+            and registration.member.user_id == request.user.id
+        )
+    return True
 
 # --- PUBLIC EVENT VIEWS ---
 
@@ -211,7 +233,13 @@ def event_ticket_view(request, ticket_code):
     registration = get_object_or_404(EventRegistration, ticket_code__iexact=ticket_code.strip())
     event = registration.event
     resources = event.resources.all()
-    user_is_member = registration.is_community_member or bool(request.user.is_authenticated and hasattr(request.user, 'profile') and request.user.profile is not None)
+    user_is_member = bool(
+        request.user.is_authenticated
+        and (
+            getattr(request.user, 'is_organizer', False)
+            or (hasattr(request.user, 'profile') and request.user.profile is not None)
+        )
+    )
 
     for res in resources:
         res.user_can_access = res.can_user_download(user=request.user, is_community_member=user_is_member)
@@ -225,6 +253,7 @@ def event_ticket_view(request, ticket_code):
         'event': event,
         'resources': resources,
         'is_community_member': user_is_member,
+        'can_manage_ticket': _can_manage_registration(request, registration),
         'resource_roles': ResourceAccessRole.choices,
         'user_feedback': user_feedback,
     })
@@ -233,16 +262,28 @@ def event_join_live_view(request, ticket_code):
     """
     Automatic Verified Join:
     When an attendee clicks 'Join Live Class', this view:
-    1. Validates their ticket and event status.
-    2. Automatically marks attendance as 'ATTENDED' and issues official certificate.
-    3. Sends in-app notification with the certificate link.
-    4. Seamlessly forwards the attendee to the online Zoom/Meet meeting URL.
+    1. Enforces ticket ownership (for member tickets) and confirmed registration status.
+    2. Verifies the event is actively live (or within its check-in window) before auto-certifying.
+    3. Marks attendance as 'ATTENDED', issues official certificate, and sends notification.
+    4. Forwards the attendee to the online Zoom/Meet meeting URL.
     """
     registration = get_object_or_404(EventRegistration, ticket_code__iexact=ticket_code.strip())
     event = registration.event
 
+    if not _can_manage_registration(request, registration):
+        messages.error(request, "Please sign in with the TechClub account that owns this ticket to join the live session.")
+        return redirect('login')
+
+    if registration.status != 'REGISTERED':
+        messages.error(request, "Only confirmed registrations can join the live session and earn attendance verification.")
+        return redirect('event_ticket', ticket_code=registration.ticket_code)
+
     if not event.meeting_url:
         messages.warning(request, f"Online meeting link for '{event.title}' is not active yet. Please contact event organizers.")
+        return redirect('event_ticket', ticket_code=registration.ticket_code)
+
+    if not event.is_within_live_window:
+        messages.warning(request, f"'{event.title}' is not live yet. Attendance verification opens 30 minutes before start time or once organizers start the live stream.")
         return redirect('event_ticket', ticket_code=registration.ticket_code)
 
     was_attended = (registration.attendance_status == 'ATTENDED')
@@ -277,6 +318,8 @@ def event_certificate_view(request, certificate_id):
         messages.error(request, "Certificates are only unlocked once attendance is officially verified by an organizer.")
         return redirect('event_ticket', ticket_code=registration.ticket_code)
 
+    founder = FounderProfile.get_solo()
+
     # Full canonical verification URL
     verification_url = request.build_absolute_uri(reverse('verify_certificate', args=[registration.certificate_id]))
 
@@ -304,6 +347,7 @@ def event_certificate_view(request, certificate_id):
     return render(request, 'events/certificate.html', {
         'registration': registration,
         'event': registration.event,
+        'founder': founder,
         'verification_url': verification_url,
         'clean_verify_url': clean_verify_url,
         'certificate_qr_b64': certificate_qr_b64,
@@ -420,6 +464,7 @@ def event_certificate_pdf_view(request, certificate_id):
     p.drawCentredString(page_w / 2, page_h - 290, f"Conducted on {event_date_str} • Category: {registration.event.category} • {venue_str}")
 
     # Bottom Verification & Signature Area
+    founder = FounderProfile.get_solo()
     # Left: Official Signature / Issuer Authority
     p.setStrokeColor(slate)
     p.setLineWidth(0.8)
@@ -427,10 +472,10 @@ def event_certificate_pdf_view(request, certificate_id):
 
     p.setFillColor(navy)
     p.setFont('Helvetica-Bold', 11)
-    p.drawCentredString(170, 100, "Mustafe Said Duale")
+    p.drawCentredString(170, 100, founder.full_name)
     p.setFillColor(slate)
     p.setFont('Helvetica', 9)
-    p.drawCentredString(170, 87, "Founder & Director, TechClub")
+    p.drawCentredString(170, 87, "Founder & Chairman, TechClub")
     p.drawCentredString(170, 75, f"Issued: {registration.certificate_issued_at.strftime('%B %d, %Y') if registration.certificate_issued_at else event_date_str}")
 
     # Center: High-Resolution Verification QR Code
@@ -441,7 +486,7 @@ def event_certificate_pdf_view(request, certificate_id):
     p.setFont('Helvetica-Bold', 7)
     p.drawCentredString(page_w / 2, 53, "SCAN TO VERIFY CREDENTIAL")
 
-    # Right: Verification ID & Security Seal
+    # Right: Verification ID & SHA-256 Digest
     p.setStrokeColor(slate)
     p.setLineWidth(0.8)
     p.line(page_w - 260, 115, page_w - 80, 115)
@@ -453,9 +498,11 @@ def event_certificate_pdf_view(request, certificate_id):
     p.setFont('Courier-Bold', 10)
     p.drawCentredString(page_w - 170, 87, registration.certificate_id)
     p.setFillColor(slate)
-    p.setFont('Helvetica', 8)
+    p.setFont('Courier', 7.5)
+    p.drawCentredString(page_w - 170, 75, f"SHA-256: {registration.short_verification_hash}")
+    p.setFont('Helvetica', 7.5)
     clean_host = request.get_host()
-    p.drawCentredString(page_w - 170, 75, f"{clean_host}/verify/{registration.certificate_id}")
+    p.drawCentredString(page_w - 170, 64, f"{clean_host}/verify/{registration.certificate_id}")
 
     # Finalize PDF
     p.showPage()
@@ -572,51 +619,28 @@ def admin_events_list_view(request):
 @user_passes_test(is_organizer)
 def admin_event_create_view(request):
     if request.method == 'POST':
-        title = request.POST.get('title', '').strip()
-        description = request.POST.get('description', '').strip()
-        category = request.POST.get('category', EventCategory.MEETUP)
-        audience_role = request.POST.get('audience_role', EventAudienceRole.PUBLIC)
-        start_datetime = request.POST.get('start_datetime')
-        end_datetime = request.POST.get('end_datetime')
-        venue = request.POST.get('venue', 'Hargeisa, Somaliland').strip()
-        capacity = int(request.POST.get('capacity', 50))
+        form = EventForm(request.POST)
+        if not form.is_valid():
+            for field, errs in form.errors.items():
+                for err in errs:
+                    messages.error(request, f"{field.replace('_', ' ').title()}: {err}" if field != '__all__' else str(err))
+            return redirect('admin_events')
+
         cover_image = request.FILES.get('cover_image')
         if cover_image:
             try:
                 validate_uploaded_image(cover_image)
             except ValidationError as e:
                 messages.error(request, f"Security Warning: {e.message}")
-                return redirect('admin_event_create')
+                return redirect('admin_events')
 
-        cover_image_url = request.POST.get('cover_image_url', '').strip()
-        status = request.POST.get('status', EventStatus.OPEN)
-
-        event_mode = request.POST.get('event_mode', EventMode.IN_PERSON)
-        meeting_url = request.POST.get('meeting_url', '').strip()
-        meeting_platform = request.POST.get('meeting_platform', 'Zoom').strip()
-        meeting_passcode = request.POST.get('meeting_passcode', '').strip()
-        is_live_now = 'is_live_now' in request.POST
-
-        event = Event.objects.create(
-            title=title,
-            description=description,
-            category=category,
-            audience_role=audience_role,
-            event_mode=event_mode,
-            meeting_url=meeting_url if meeting_url else None,
-            meeting_platform=meeting_platform,
-            meeting_passcode=meeting_passcode if meeting_passcode else None,
-            is_live_now=is_live_now,
-            start_datetime=start_datetime,
-            end_datetime=end_datetime,
-            venue=venue,
-            capacity=capacity,
-            registration_deadline=start_datetime,
-            cover_image=cover_image if cover_image else None,
-            cover_image_url=cover_image_url or ('/static/images/hub-hero.png' if not cover_image else ''),
-            status=status,
-            created_by=request.user
-        )
+        event = form.save(commit=False)
+        event.registration_deadline = event.start_datetime
+        event.cover_image = cover_image if cover_image else None
+        if not event.cover_image_url and not cover_image:
+            event.cover_image_url = '/static/images/hub-hero.png'
+        event.created_by = request.user
+        event.save()
 
         # Optional Resource Upload on creation
         resource_file = request.FILES.get('resource_file')
@@ -654,35 +678,25 @@ def admin_event_create_view(request):
 def admin_event_edit_view(request, event_id):
     event = get_object_or_404(Event, id=event_id)
     if request.method == 'POST':
-        event.title = request.POST.get('title', '').strip()
-        event.description = request.POST.get('description', '').strip()
-        event.category = request.POST.get('category', EventCategory.MEETUP)
-        event.audience_role = request.POST.get('audience_role', EventAudienceRole.PUBLIC)
-        event.event_mode = request.POST.get('event_mode', EventMode.IN_PERSON)
-        event.meeting_url = request.POST.get('meeting_url', '').strip() or None
-        event.meeting_platform = request.POST.get('meeting_platform', 'Zoom').strip()
-        event.meeting_passcode = request.POST.get('meeting_passcode', '').strip() or None
-        event.is_live_now = 'is_live_now' in request.POST
-        event.start_datetime = request.POST.get('start_datetime')
-        event.end_datetime = request.POST.get('end_datetime')
-        event.venue = request.POST.get('venue', 'Hargeisa, Somaliland').strip()
-        event.capacity = int(request.POST.get('capacity', 50))
-        event.status = request.POST.get('status', EventStatus.OPEN)
+        form = EventForm(request.POST, instance=event)
+        if not form.is_valid():
+            for field, errs in form.errors.items():
+                for err in errs:
+                    messages.error(request, f"{field.replace('_', ' ').title()}: {err}" if field != '__all__' else str(err))
+            return redirect('admin_event_edit', event_id=event.id)
 
         # Upload cover image from computer with strict security validation
         new_cover = request.FILES.get('cover_image')
         if new_cover:
             try:
                 validate_uploaded_image(new_cover)
-                event.cover_image = new_cover
             except ValidationError as e:
                 messages.error(request, f"Security Warning: {e.message}")
                 return redirect('admin_event_edit', event_id=event.id)
 
-        cover_url = request.POST.get('cover_image_url', '').strip()
-        if cover_url:
-            event.cover_image_url = cover_url
-
+        event = form.save(commit=False)
+        if new_cover:
+            event.cover_image = new_cover
         event.save()
 
         # Handle Resource Upload during edit
@@ -808,26 +822,24 @@ def admin_event_resource_delete_view(request, resource_id):
 def event_resource_download_view(request, resource_id):
     """
     Secure tracked resource download endpoint.
-    Verifies user permissions according to access_role,
+    Verifies authenticated user permissions according to access_role,
     atomically increments download_count, and streams the file as an attachment.
     """
     res = get_object_or_404(EventResource, id=resource_id)
 
-    # Determine membership context
-    user_is_member = False
-    if request.user.is_authenticated and hasattr(request.user, 'profile') and request.user.profile is not None:
-        user_is_member = True
-
-    ticket_code = request.GET.get('ticket', '').strip()
-    if ticket_code:
-        reg = EventRegistration.objects.filter(ticket_code__iexact=ticket_code, event=res.event).first()
-        if reg and reg.is_community_member:
-            user_is_member = True
+    # Determine membership strictly from authenticated session (no unauthenticated ticket_code bypass)
+    user_is_member = bool(
+        request.user.is_authenticated
+        and (
+            getattr(request.user, 'is_organizer', False)
+            or (hasattr(request.user, 'profile') and request.user.profile is not None)
+        )
+    )
 
     if not res.can_user_download(user=request.user, is_community_member=user_is_member):
         if res.access_role == ResourceAccessRole.MEMBER or res.is_members_only:
-            messages.warning(request, f"'{res.title}' is exclusive to verified TechClub Community Members. Apply for membership to unlock.")
-            return redirect('apply')
+            messages.warning(request, f"'{res.title}' is exclusive to verified TechClub Community Members. Sign in or apply for membership to unlock.")
+            return redirect('login' if not request.user.is_authenticated else 'apply')
         messages.error(request, f"You do not have permission to download '{res.title}'.")
         return redirect('event_detail', event_id=res.event.id)
 
@@ -917,6 +929,7 @@ def admin_attendance_view(request, event_id=None):
 
 @login_required
 @user_passes_test(is_organizer)
+@require_POST
 def admin_attendance_toggle(request, reg_id):
     reg = get_object_or_404(EventRegistration, id=reg_id)
     new_status = request.POST.get('status')
@@ -951,10 +964,10 @@ def admin_export_attendance_csv(request, event_id):
     writer.writerow(['Event Title', 'Attendee Name', 'Attendee Email', 'Phone', 'Registration Status', 'Attendance Status', 'Registered At'])
 
     for r in event.registrations.all():
-        writer.writerow([
+        writer.writerow(sanitize_csv_row([
             event.title, r.attendee_name, r.attendee_email, r.attendee_phone,
             r.status, r.attendance_status, r.registered_at.strftime('%Y-%m-%d %H:%M')
-        ])
+        ]))
 
     return response
 
@@ -1008,7 +1021,7 @@ def event_calendar_ics_view(request, event_id):
 def event_ticket_cancel_view(request, ticket_code):
     """
     Self-Service RSVP Cancellation with Automated Priority Waitlist Promotion.
-    1. Validates ticket.
+    1. Validates ticket and ownership.
     2. Updates registration status to 'CANCELLED'.
     3. Finds earliest waitlisted attendee and promotes them to 'REGISTERED'.
     4. Notifies promoted attendee and logs activities.
@@ -1018,6 +1031,10 @@ def event_ticket_cancel_view(request, ticket_code):
 
     registration = get_object_or_404(EventRegistration, ticket_code__iexact=ticket_code.strip())
     event = registration.event
+
+    if not _can_manage_registration(request, registration):
+        messages.error(request, "You must be signed in as the ticket owner to cancel this RSVP.")
+        return redirect('login')
 
     if registration.attendance_status == 'ATTENDED':
         messages.error(request, "This pass has already been verified as attended and cannot be cancelled.")
@@ -1093,6 +1110,10 @@ def event_submit_feedback_view(request, ticket_code):
 
     registration = get_object_or_404(EventRegistration, ticket_code__iexact=ticket_code.strip())
     event = registration.event
+
+    if not _can_manage_registration(request, registration):
+        messages.error(request, "You must be signed in as the ticket owner to submit feedback.")
+        return redirect('login')
 
     if registration.attendance_status != 'ATTENDED':
         messages.error(request, "Only verified attendees who checked in to this event can submit a rating and feedback.")

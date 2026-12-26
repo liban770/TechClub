@@ -67,15 +67,21 @@
                   <p class="text-[11px] text-on-surface-variant line-clamp-2 mt-0.5">{{ n.message }}</p>
                   <div class="flex items-center justify-between gap-2 mt-2 pt-1">
                     {% if n.link %}
-                    <a href="{% url 'mark_notification_read' n.id %}" class="text-[10px] font-bold text-secondary hover:underline flex items-center gap-0.5">
-                      <span>View</span>
-                      <span class="material-symbols-outlined text-[11px]">arrow_forward</span>
-                    </a>
+                    <form method="POST" action="{% url 'mark_notification_read' n.id %}" class="inline">
+                      {% csrf_token %}
+                      <button type="submit" class="text-[10px] font-bold text-secondary hover:underline flex items-center gap-0.5 cursor-pointer">
+                        <span>View</span>
+                        <span class="material-symbols-outlined text-[11px]">arrow_forward</span>
+                      </button>
+                    </form>
                     {% else %}
                     <span></span>
                     {% endif %}
                     {% if not n.is_read %}
-                    <a href="{% url 'mark_notification_read' n.id %}" class="text-[10px] text-on-surface-variant hover:text-primary">Dismiss</a>
+                    <form method="POST" action="{% url 'mark_notification_read' n.id %}" class="inline">
+                      {% csrf_token %}
+                      <button type="submit" class="text-[10px] text-on-surface-variant hover:text-primary cursor-pointer">Dismiss</button>
+                    </form>
                     {% endif %}
                   </div>
                 </div>

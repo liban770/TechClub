@@ -152,3 +152,39 @@ class TechClubSystemTests(TestCase):
         self.assertEqual(att_resp.status_code, 302)
         reg1.refresh_from_db()
         self.assertEqual(reg1.attendance_status, 'ATTENDED')
+
+    def test_apply_honeypot_and_csv_sanitization_and_token_redaction(self):
+        from django.core.cache import cache
+        cache.clear()
+
+        # 1. Bot submission filling honeypot field is silently discarded
+        bot_resp = self.client.post(reverse('apply'), {
+            'website_hp': 'http://spam-bot.example',
+            'full_name': 'Spam Bot',
+            'email': 'bot@spam.example',
+            'phone': '+25263000000',
+            'current_role': 'Bot',
+        })
+        self.assertEqual(bot_resp.status_code, 302)
+        self.assertFalse(Application.objects.filter(email='bot@spam.example').exists())
+
+        # 2. CSV export sanitizes formula payloads
+        app = Application.objects.create(
+            full_name='=SUM(A1:A2)',
+            email='formula@applicant.so',
+            phone='+25263111111',
+            current_role='Engineer',
+            profile_summary='Test bio',
+        )
+        self.client.login(username='lead@techclub.so', password='testpassword123')
+        csv_resp = self.client.get(reverse('admin_export_applications_csv'))
+        self.assertEqual(csv_resp.status_code, 200)
+        self.assertIn("'=SUM(A1:A2)", csv_resp.content.decode('utf-8'))
+
+        # 3. Approval notification redacts activation token in NotificationLog
+        self.client.post(reverse('admin_application_action', args=[app.id]), {'action': 'APPROVE'})
+        new_user = User.objects.get(email='formula@applicant.so')
+        log = NotificationLog.objects.filter(recipient_email='formula@applicant.so', message_type='APPLICATION_APPROVED').first()
+        self.assertIsNotNone(log)
+        self.assertNotIn(new_user.activation_token, log.content)
+        self.assertIsNone(log.activation_url)

@@ -138,17 +138,29 @@ class OnlineEventsAndResourcesTests(TestCase):
         self.assertIsNone(registration.certificate_id)
 
         client = Client()
-        # Click "Join Live Class"
+        # 1. Premature join (event is 2 days away and is_live_now=False) must NOT issue a certificate
+        early_resp = client.get(f'/events/ticket/{registration.ticket_code}/join-live/')
+        self.assertEqual(early_resp.status_code, 302)
+        self.assertIn(registration.ticket_code, early_resp.url)
+        registration.refresh_from_db()
+        self.assertEqual(registration.attendance_status, 'PENDING')
+        self.assertIsNone(registration.certificate_id)
+
+        # 2. Once event is marked live, clicking "Join Live Class" verifies attendance and issues certificate
+        self.online_event.is_live_now = True
+        self.online_event.save()
+
         response = client.get(f'/events/ticket/{registration.ticket_code}/join-live/')
         # Should redirect to Zoom meeting url
         self.assertEqual(response.status_code, 302)
         self.assertEqual(response.url, self.online_event.meeting_url)
 
-        # Verify attendance marked and certificate automatically issued
+        # Verify attendance marked and certificate + SHA-256 hash automatically issued
         registration.refresh_from_db()
         self.assertEqual(registration.attendance_status, 'ATTENDED')
         self.assertIsNotNone(registration.certificate_id)
         self.assertTrue(registration.certificate_id.startswith('TC-CERT-'))
+        self.assertEqual(len(registration.verification_hash), 64)
         self.assertIsNotNone(registration.certificate_issued_at)
 
     def test_community_member_vs_guest_differentiation(self):
@@ -377,18 +389,18 @@ class OnlineEventsAndResourcesTests(TestCase):
             ticket_code='TC-MEMBER-TEST-01'
         )
 
-        # Guest with verified member ticket can download via ticket query param
+        # Unauthenticated visitor passing a member's ticket code MUST be blocked (no IDOR bypass)
         ticket_download_resp = client.get(f'/events/resources/{member_res.id}/download/?ticket={reg.ticket_code}')
-        self.assertEqual(ticket_download_resp.status_code, 200)
+        self.assertEqual(ticket_download_resp.status_code, 302)
         member_res.refresh_from_db()
-        self.assertEqual(member_res.download_count, 1)
+        self.assertEqual(member_res.download_count, 0)
 
         # Logged-in member can download directly
         client.force_login(self.member_user)
         logged_in_resp = client.get(f'/events/resources/{member_res.id}/download/')
         self.assertEqual(logged_in_resp.status_code, 200)
         member_res.refresh_from_db()
-        self.assertEqual(member_res.download_count, 2)
+        self.assertEqual(member_res.download_count, 1)
 
     def test_calendar_generation_and_ics_download(self):
         """Feature 1: Test Google Calendar URL generation and .ics download endpoint."""
@@ -492,6 +504,77 @@ class OnlineEventsAndResourcesTests(TestCase):
         self.online_event.refresh_from_db()
         self.assertEqual(self.online_event.average_rating, 5.0)
         self.assertEqual(self.online_event.feedback_count, 1)
+
+    def test_member_ticket_ownership_and_pdf_certificate(self):
+        """Ensure member-linked tickets require authentication to cancel/join and PDF uses FounderProfile."""
+        from django.test import override_settings
+        from dashboard.models import FounderProfile
+
+        founder = FounderProfile.get_solo()
+        founder.full_name = "Ahmed Liban Mohamed"
+        founder.save()
+
+        profile = MemberProfile.objects.create(user=self.member_user, full_name="Owned Member")
+        self.online_event.is_live_now = True
+        self.online_event.save()
+
+        reg = EventRegistration.objects.create(
+            event=self.online_event,
+            member=profile,
+            attendee_name="Owned Member",
+            attendee_email=self.member_user.email,
+            status="REGISTERED",
+        )
+
+        # High-entropy 64-bit ticket code
+        self.assertEqual(len(reg.ticket_code), len("TC-EVT-") + 16)
+
+        # WhatsApp URL uses SITE_URL instead of hardcoded localhost
+        with override_settings(SITE_URL="https://techclub.so"):
+            self.assertIn("techclub.so", reg.whatsapp_ticket_url)
+            self.assertNotIn("127.0.0.1", reg.whatsapp_ticket_url)
+
+        anon = Client()
+        # Unauthenticated attacker cannot cancel or join-live on a member's ticket
+        cancel_resp = anon.post(f"/events/ticket/{reg.ticket_code}/cancel/")
+        self.assertEqual(cancel_resp.status_code, 302)
+        self.assertIn("login", cancel_resp.url)
+        reg.refresh_from_db()
+        self.assertEqual(reg.status, "REGISTERED")
+
+        join_resp = anon.get(f"/events/ticket/{reg.ticket_code}/join-live/")
+        self.assertEqual(join_resp.status_code, 302)
+        self.assertIn("login", join_resp.url)
+        reg.refresh_from_db()
+        self.assertEqual(reg.attendance_status, "PENDING")
+
+        # Authenticated owner can join live and download PDF certificate
+        owner_client = Client()
+        owner_client.force_login(self.member_user)
+        ok_join = owner_client.get(f"/events/ticket/{reg.ticket_code}/join-live/")
+        self.assertEqual(ok_join.status_code, 302)
+        self.assertEqual(ok_join.url, self.online_event.meeting_url)
+        reg.refresh_from_db()
+        self.assertEqual(reg.attendance_status, "ATTENDED")
+
+        pdf_resp = owner_client.get(f"/events/certificate/{reg.certificate_id}/pdf/")
+        self.assertEqual(pdf_resp.status_code, 200)
+        self.assertEqual(pdf_resp["Content-Type"], "application/pdf")
+
+    def test_csv_formula_sanitization_on_attendance_export(self):
+        """Ensure formula-prefixed attendee names are escaped in CSV export."""
+        EventRegistration.objects.create(
+            event=self.online_event,
+            attendee_name="=cmd|' /C calc'!A0",
+            attendee_email="csvtest@example.com",
+        )
+        client = Client()
+        client.force_login(self.organizer)
+        resp = client.get(f"/admin-ops/attendance/{self.online_event.id}/export/csv/")
+        self.assertEqual(resp.status_code, 200)
+        body = resp.content.decode("utf-8")
+        self.assertIn("'=cmd|", body)
+        self.assertNotIn(",=cmd|", body)
 
 
 

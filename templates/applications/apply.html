@@ -123,6 +123,11 @@
 
       <form method="POST" action="{% url 'apply' %}" id="applicationForm" novalidate class="space-y-6">
         {% csrf_token %}
+        <!-- Anti-Bot Honeypot Field (hidden from humans) -->
+        <div class="hidden" aria-hidden="true">
+          <label for="website_hp">Leave this field blank</label>
+          <input type="text" name="website_hp" id="website_hp" tabindex="-1" autocomplete="off" value=""/>
+        </div>
 
         <!-- STEP 1: Personal Info -->
         <div id="stepSection-1" class="step-content space-y-6">

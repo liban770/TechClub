@@ -64,7 +64,10 @@
                   <p class="text-[11px] text-on-surface-variant line-clamp-2 mt-0.5">{{ n.message }}</p>
                   {% if not n.is_read %}
                   <div class="mt-1 flex items-center justify-end">
-                    <a href="{% url 'mark_notification_read' n.id %}" class="text-[10px] text-secondary font-semibold hover:underline">Mark read</a>
+                    <form method="POST" action="{% url 'mark_notification_read' n.id %}" class="inline">
+                      {% csrf_token %}
+                      <button type="submit" class="text-[10px] text-secondary font-semibold hover:underline cursor-pointer">Mark read</button>
+                    </form>
                   </div>
                   {% endif %}
                 </div>

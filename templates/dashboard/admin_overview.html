@@ -39,10 +39,13 @@
         <span class="material-symbols-outlined text-[16px]">download</span>
         <span>Export CSVs</span>
       </a>
-      <a href="{% url 'admin_backup_download' %}" class="flex items-center gap-1.5 px-3 py-2 bg-surface-container-lowest text-on-surface hover:bg-surface-container text-xs font-bold rounded-xl border border-surface-container-high shadow-sm transition-all" title="Download Complete System Database Backup (JSON)">
-        <span class="material-symbols-outlined text-[16px]">cloud_download</span>
-        <span>Backup (JSON)</span>
-      </a>
+      <form method="POST" action="{% url 'admin_backup_download' %}" class="inline">
+        {% csrf_token %}
+        <button type="submit" class="flex items-center gap-1.5 px-3 py-2 bg-surface-container-lowest text-on-surface hover:bg-surface-container text-xs font-bold rounded-xl border border-surface-container-high shadow-sm transition-all cursor-pointer" title="Download Sanitized System Database Backup (JSON)">
+          <span class="material-symbols-outlined text-[16px]">cloud_download</span>
+          <span>Backup (JSON)</span>
+        </button>
+      </form>
       <a href="{% url 'admin_partners' %}" class="flex items-center gap-1.5 px-3 py-2 bg-surface-container-lowest text-on-surface hover:bg-surface-container text-xs font-bold rounded-xl border border-surface-container-high shadow-sm transition-all" title="Manage Corporate Partners &amp; Trust Endorsements">
         <span class="material-symbols-outlined text-[16px] text-secondary">handshake</span>
         <span>Partners</span>
@@ -330,9 +333,12 @@
                 {% else %}
                 <span class="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[10px] font-bold">Pending</span>
                 {% endif %}
-                <a href="{% url 'admin_inquiry_toggle' inq.id %}" class="px-2.5 py-1 rounded-lg bg-surface-container hover:bg-surface-container-high text-[11px] font-bold text-primary transition-colors">
-                  {% if inq.is_reviewed %}Mark Pending{% else %}Mark Reviewed{% endif %}
-                </a>
+                <form method="POST" action="{% url 'admin_inquiry_toggle' inq.id %}" class="inline">
+                  {% csrf_token %}
+                  <button type="submit" class="px-2.5 py-1 rounded-lg bg-surface-container hover:bg-surface-container-high text-[11px] font-bold text-primary transition-colors cursor-pointer">
+                    {% if inq.is_reviewed %}Mark Pending{% else %}Mark Reviewed{% endif %}
+                  </button>
+                </form>
               </div>
             </div>
             <p class="text-xs text-on-surface-variant bg-surface-container-low p-2.5 rounded-xl border border-surface-container leading-relaxed">

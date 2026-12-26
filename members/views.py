@@ -7,12 +7,24 @@ from django.utils import timezone
 from django.core.exceptions import ValidationError
 from django.db.models import Count, Q
 from techclub_core.validators import validate_uploaded_image
+from techclub_core.utils import sanitize_csv_row
 from .models import MemberProfile, Skill
+from .forms import MemberProfileForm
 from applications.models import DisciplineCategory, ExperienceLevel
 from accounts.models import log_activity, notify_user
 
 def is_organizer(user):
     return user.is_authenticated and user.is_organizer
+
+
+def _is_verified_member_or_organizer(user):
+    if not user or not user.is_authenticated:
+        return False
+    return bool(
+        getattr(user, 'is_organizer', False)
+        or getattr(user, 'is_community_member', False)
+        or hasattr(user, 'profile')
+    )
 
 # --- PUBLIC / MEMBER DIRECTORY VIEWS ---
 
@@ -23,7 +35,13 @@ def member_directory_view(request):
     skill_filter = request.GET.get('skill', 'ALL')
     mentor_only = request.GET.get('mentor', '') == '1'
 
-    members = MemberProfile.objects.exclude(profile_visibility='PRIVATE').prefetch_related('skills')
+    can_see_members_only = _is_verified_member_or_organizer(request.user)
+    if can_see_members_only:
+        base_qs = MemberProfile.objects.exclude(profile_visibility='PRIVATE')
+    else:
+        base_qs = MemberProfile.objects.filter(profile_visibility='PUBLIC')
+
+    members = base_qs.prefetch_related('skills')
 
     if search_query:
         members = members.filter(
@@ -71,17 +89,23 @@ def member_directory_view(request):
         'total_results': members.count(),
         'disciplines': DisciplineCategory.choices,
         'seniorities': ExperienceLevel.choices,
-        'total_active': MemberProfile.objects.exclude(profile_visibility='PRIVATE').count(),
+        'total_active': base_qs.count(),
     }
     return render(request, 'members/directory.html', context)
 
 def member_profile_view(request, member_id):
     member = get_object_or_404(MemberProfile, id=member_id)
+    user_is_owner = request.user.is_authenticated and request.user == member.user
+    user_is_organizer = request.user.is_authenticated and getattr(request.user, 'is_organizer', False)
+
     if member.profile_visibility == 'PRIVATE':
-        user_is_owner = request.user.is_authenticated and request.user == member.user
-        user_is_organizer = request.user.is_authenticated and getattr(request.user, 'is_organizer', False)
         if not (user_is_owner or user_is_organizer):
             raise Http404("This member profile is private.")
+    elif member.profile_visibility == 'MEMBERS_ONLY':
+        if not (user_is_owner or _is_verified_member_or_organizer(request.user)):
+            messages.info(request, "This profile is visible to verified TechClub members only. Please sign in to view.")
+            return redirect('login')
+
     return render(request, 'members/profile_detail.html', {'member': member})
 
 @login_required
@@ -94,37 +118,30 @@ def profile_edit_view(request):
     )
 
     if request.method == 'POST':
-        profile.full_name = request.POST.get('full_name', '').strip()
-        profile.professional_title = request.POST.get('professional_title', '').strip()
-        profile.organization = request.POST.get('organization', '').strip()
-        profile.discipline = request.POST.get('discipline', DisciplineCategory.SOFTWARE_ENG)
-        profile.experience_level = request.POST.get('experience_level', ExperienceLevel.JUNIOR)
-        profile.location = request.POST.get('location', 'Hargeisa, Somaliland').strip()
-        profile.bio = request.POST.get('bio', '').strip()
-        profile.avatar_url = request.POST.get('avatar_url', '').strip()
-        
+        form = MemberProfileForm(request.POST, instance=profile)
+        if not form.is_valid():
+            for field, errs in form.errors.items():
+                for err in errs:
+                    messages.error(request, f"{field.replace('_', ' ').title()}: {err}")
+            return redirect('profile_edit')
+
         # Handle file upload from computer with strict security validation
         new_photo = request.FILES.get('profile_photo')
         if new_photo:
             try:
                 validate_uploaded_image(new_photo)
-                profile.profile_photo = new_photo
             except ValidationError as e:
                 messages.error(request, f"Security Warning: {e.message}")
                 return redirect('profile_edit')
 
-        profile.github_url = request.POST.get('github_url', '').strip()
-        profile.linkedin_url = request.POST.get('linkedin_url', '').strip()
-        profile.portfolio_url = request.POST.get('portfolio_url', '').strip()
-        profile.profile_visibility = request.POST.get('profile_visibility', 'PUBLIC')
-        profile.show_email = 'show_email' in request.POST
-        profile.show_phone = 'show_phone' in request.POST
-
+        profile = form.save(commit=False)
+        if new_photo:
+            profile.profile_photo = new_photo
         profile.save()
 
-        # Update skills
-        skills_str = request.POST.get('skills_input', '').strip()
-        if skills_str:
+        # Update skills (supports clearing all skills when submitted empty)
+        if 'skills_input' in request.POST:
+            skills_str = request.POST.get('skills_input', '').strip()
             profile.skills.clear()
             for s_name in [s.strip() for s in skills_str.split(',') if s.strip()]:
                 skill, _ = Skill.objects.get_or_create(name=s_name)
@@ -142,7 +159,7 @@ def profile_edit_view(request):
             "Profile Updated",
             "Your community member profile was saved successfully.",
             "SUCCESS",
-            link=f"/members/{profile.id}/"
+            link=f"/directory/{profile.id}/"
         )
 
         messages.success(request, "Your member profile has been updated successfully!")
@@ -193,10 +210,10 @@ def admin_export_members_csv(request):
     ])
 
     for m in MemberProfile.objects.all().order_by('-created_at'):
-        writer.writerow([
+        writer.writerow(sanitize_csv_row([
             m.id, m.full_name, m.user.email, m.professional_title, m.discipline,
             m.organization, m.experience_level, m.location,
             'Yes' if m.is_mentor else 'No', m.cohort, m.created_at.strftime('%Y-%m-%d')
-        ])
+        ]))
 
     return response

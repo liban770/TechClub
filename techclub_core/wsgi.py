@@ -21,11 +21,12 @@ if 'VERCEL' in os.environ and 'DATABASE_URL' not in os.environ:
             django.setup()
             from django.core.management import call_command
             call_command('migrate', interactive=False)
-            try:
-                import seed_data
-                seed_data.run_seed()
-            except Exception as se:
-                print(f"Seed notice: {se}")
+            if os.environ.get('ALLOW_DEMO_SEED', 'False').lower() in ('true', '1'):
+                try:
+                    import seed_data
+                    seed_data.run_seed()
+                except Exception as se:
+                    print(f"Seed notice: {se}")
             with open(flag_file, 'w') as f:
                 f.write('ready')
     except Exception as e:

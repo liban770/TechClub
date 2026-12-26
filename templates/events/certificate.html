@@ -174,10 +174,10 @@
           <!-- Founder & Chairman Signature (Strictly Founder & Chairman, TechClub) -->
           <div class="space-y-1 text-center">
             <div class="font-['Alex_Brush',_cursive] text-3xl sm:text-4xl text-neutral-900 leading-none select-none">
-              Ahmed Liban
+              {{ founder.full_name|default:"Ahmed Liban Mohamed" }}
             </div>
             <div class="w-44 h-[1.5px] bg-neutral-800 mx-auto mt-1"></div>
-            <div class="text-xs font-bold text-primary uppercase tracking-wider font-sans">Ahmed Liban Mohamed</div>
+            <div class="text-xs font-bold text-primary uppercase tracking-wider font-sans">{{ founder.full_name|default:"Ahmed Liban Mohamed" }}</div>
             <div class="text-[11px] text-neutral-600 font-semibold font-sans">Founder &amp; Chairman, TechClub</div>
           </div>
 
@@ -224,8 +224,8 @@
               </a>
             </div>
           </div>
-          <div class="text-[10px] text-neutral-400 font-mono tracking-wider uppercase">
-            Tamper-Proof Digital Credential • TechClub Registry
+          <div class="text-[10px] text-neutral-500 font-mono tracking-wider uppercase">
+            SHA-256: <span class="text-primary font-bold">{{ registration.short_verification_hash }}</span> • TechClub Registry
           </div>
         </div>
 
