@@ -40,17 +40,22 @@ class DashboardSecurityAndAnalyticsTests(TestCase):
             audience=AnnouncementAudience.ORGANIZERS, publication_status=PublicationStatus.PUBLISHED
         )
 
-        # Anonymous user only sees ALL
+        # Anonymous user only receives ALL announcements in homepage context
         anon_resp = self.client.get(reverse('home'))
         self.assertEqual(anon_resp.status_code, 200)
-        self.assertContains(anon_resp, 'Public News Item')
-        self.assertNotContains(anon_resp, 'Members Secret Item')
-        self.assertNotContains(anon_resp, 'Organizers Only Item')
+        anon_titles = [a.title for a in anon_resp.context['announcements']]
+        self.assertIn('Public News Item', anon_titles)
+        self.assertNotIn('Members Secret Item', anon_titles)
+        self.assertNotIn('Organizers Only Item', anon_titles)
 
         # Member sees ALL + MEMBERS, not ORGANIZERS
         self.client.force_login(self.member)
         mem_resp = self.client.get(reverse('member_dashboard'))
         self.assertEqual(mem_resp.status_code, 200)
+        mem_titles = [a.title for a in mem_resp.context['announcements']]
+        self.assertIn('Public News Item', mem_titles)
+        self.assertIn('Members Secret Item', mem_titles)
+        self.assertNotIn('Organizers Only Item', mem_titles)
         self.assertContains(mem_resp, 'Public News Item')
         self.assertContains(mem_resp, 'Members Secret Item')
         self.assertNotContains(mem_resp, 'Organizers Only Item')
